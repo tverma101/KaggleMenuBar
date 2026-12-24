@@ -50,7 +50,7 @@ KNOWN_STATUSES = {
     "NEW_SCRIPT",
 }
 ACTIVE_STATUSES = {"QUEUED", "RUNNING"}
-RECHECK_STATUSES = {"QUEUED", "RUNNING", "UNKNOWN"}
+RECHECK_STATUSES = {"QUEUED", "RUNNING", "UNKNOWN", "UNAVAILABLE"}
 
 STATUS_RE = re.compile(r'has status\s+"(?:KernelWorkerStatus\.)?([A-Z_]+)"')
 EXCEPTION_RE = re.compile(r"^[A-Za-z_][\w.]*(Error|Exception)\b.*")
@@ -412,9 +412,14 @@ class Hub:
                     status = "COMPLETE"
                 checked_at = number(before.get("checked_at"))
             if status in ACTIVE_STATUSES:
+                if before.get("status") == "UNAVAILABLE" and before.get("listed") != row["listed_raw"]:
+                    first_active = None
                 first_active = first_active if first_active is not None else time.time()
-            else:
+            elif status != "UNAVAILABLE" or before.get("listed") != row["listed_raw"]:
                 first_active = None
+            # During an unavailable check, retain only a previously observed
+            # start for the same listed run; the snapshot still reports no
+            # confirmed active status for it.
             entry = {
                 "status": status,
                 "checked_at": checked_at,
@@ -450,11 +455,12 @@ class Hub:
             }))
         active.sort(key=lambda pair: (-pair[0], pair[1]["ref"]))
 
-        unavailable = sum(1 for entry in final.values() if entry["status"] == "UNAVAILABLE")
+        unavailable_refs = sorted(ref for ref, entry in final.items() if entry["status"] == "UNAVAILABLE")
         return {
             "activeRuns": [run for _, run in active],
             "notebooksChecked": len(rows),
-            "unavailableCount": unavailable + skipped,
+            "unavailableCount": len(unavailable_refs) + skipped,
+            "unavailableRefs": unavailable_refs,
             "checkedAt": time.time(),
         }
 

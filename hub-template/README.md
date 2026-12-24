@@ -8,7 +8,7 @@
 
 ```json
 {"activeRuns":[{"ref":"owner/slug","title":"str","status":"QUEUED","lastRunAt":"2026-10-19T12:00:00.000000","project":null,"accelerator":"GPU"}],
- "notebooksChecked":1,"unavailableCount":0,"checkedAt":1792411200.0}
+ "notebooksChecked":1,"unavailableCount":0,"unavailableRefs":[],"checkedAt":1792411200.0}
 ```
 
 - `status` is `QUEUED` or `RUNNING`.
@@ -17,6 +17,7 @@
 - `accelerator` is `CPU`, `GPU`, `TPU` or `null` when the hub does not know. Older hubs leave it out, which the app reads as `null`. The app also accepts a Kaggle machine shape such as `NvidiaTeslaT4`.
 - `notebooksChecked` counts the usable notebooks in the Kaggle list, plus tracked notebooks that the list does not show yet.
 - `unavailableCount` counts notebooks Kaggle refused to report on (403, 404 or "Cannot access kernel"), plus list rows that had no valid `owner/slug` ref.
+- `unavailableRefs` lists the valid refs for those unavailable notebook statuses. Callers can retain a matching previous run as **last known**, not confirmed running. Older hubs omit this field; a nonzero count still means the snapshot is incomplete.
 - `checkedAt` is the Unix time in seconds when the snapshot finished.
 - Nothing else is printed to stdout.
 
@@ -30,7 +31,7 @@ A snapshot reports `accelerator` only for notebooks tracked with `--accelerator`
 
 The hub runs `kaggle kernels list --mine --sort-by dateRun --page-size 100 --format json` and then `kaggle kernels status REF` only for notebooks that may have changed. All other notebooks are assumed finished. A notebook gets a status call when any of these holds:
 
-1. It was last seen as queued, running or unknown (or never checked), and its listed run time is within the last 13 hours.
+1. It was last seen as queued, running, unknown or unavailable, or was never checked and its listed run time is within the last 13 hours. Unavailable statuses are retried on the next normal snapshot, under the same shared request budget.
 2. Its listed run time changed since the previous snapshot.
 3. It is one of the 5 most recent runs within 24 hours and its last check is more than 120 seconds old.
 4. It was tracked within the last hour.

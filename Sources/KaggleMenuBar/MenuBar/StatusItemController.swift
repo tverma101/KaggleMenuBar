@@ -230,7 +230,7 @@ final class StatusItemController: NSObject {
                 model.indicators = [.checking]
             }
         }
-        model.showsWarning = store.errorMessage != nil
+        model.showsWarning = store.errorMessage != nil || store.unavailableCount > 0
         return model
     }
 
@@ -245,6 +245,8 @@ final class StatusItemController: NSObject {
         case .connected:
             if store.snapshotState == .failed {
                 summary = "Kaggle: status check failed"
+            } else if store.snapshotState == .degraded {
+                summary = "Kaggle: some notebook statuses unavailable"
             } else if store.activeRuns.isEmpty {
                 summary = store.snapshotState == .checking ? "Kaggle: checking notebooks" : "Kaggle: nothing running"
             } else {
@@ -258,7 +260,11 @@ final class StatusItemController: NSObject {
             let elapsed = run.lastRunAt.map { " \(ElapsedTime.label(since: $0, now: now))" } ?? ""
             return "\(run.status.label)\(elapsed) · \(run.title)"
         }
-        if store.activeRuns.count > 8 { lines.append("and \(store.activeRuns.count - 8) more") }
+        lines += store.staleRuns.prefix(max(0, 8 - store.activeRuns.count)).map { run in
+            "Last known: \(run.status.label) · \(run.title) (status unavailable)"
+        }
+        let totalRuns = store.activeRuns.count + store.staleRuns.count
+        if totalRuns > 8 { lines.append("and \(totalRuns - 8) more") }
         if let error = store.errorMessage { lines.append(error) }
         button.toolTip = lines.joined(separator: "\n")
     }

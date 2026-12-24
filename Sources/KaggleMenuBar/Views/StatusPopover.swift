@@ -67,6 +67,7 @@ struct StatusPopover: View {
             return "Connecting…"
         case .connected:
             if store.snapshotState == .failed { return "Status check failed" }
+            if store.snapshotState == .degraded { return "Some statuses unavailable" }
             if store.activeRuns.isEmpty {
                 return store.snapshotState == .checking ? "Checking notebooks…" : "Nothing running"
             }
@@ -87,8 +88,10 @@ struct StatusPopover: View {
         case .connecting:
             message(progress: true, "Finish signing in to Kaggle in your browser.")
         case .connected:
-            if !store.activeRuns.isEmpty {
+            if !store.activeRuns.isEmpty || !store.staleRuns.isEmpty {
                 runList
+            } else if store.snapshotState == .degraded {
+                message(progress: false, "Some notebook statuses are unavailable. No current runs could be confirmed.")
             } else if store.snapshotState == .failed {
                 message(progress: false, "Notebook status is unavailable. Use Refresh to try again.")
             } else if store.snapshotState == .checking {
@@ -107,6 +110,9 @@ struct StatusPopover: View {
                         NotebookRow(run: run, now: context.date,
                                     hiddenFromMenuBar: run.accelerator.map(store.hiddenAccelerators.contains) ?? false,
                                     onOpen: onOpen)
+                    }
+                    ForEach(store.staleRuns) { run in
+                        NotebookRow(run: run, now: context.date, isStale: true, onOpen: onOpen)
                     }
                 }
                 .padding(6)

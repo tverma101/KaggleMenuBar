@@ -65,6 +65,9 @@ struct ActivitySnapshot: Sendable {
     let activeRuns: [NotebookRun]
     let notebooksChecked: Int
     var unavailableCount: Int = 0
+    /// The listed notebooks whose status could not be read. Older hubs
+    /// supply only the count; that cannot safely identify a stale run.
+    var unavailableRefs: Set<String> = []
     var source: Source = .direct
 }
 

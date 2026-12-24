@@ -6,10 +6,11 @@ import SwiftUI
 struct RunRing: View {
     let run: NotebookRun
     let now: Date
+    var isStale = false
     var size: CGFloat = 24
 
     var body: some View {
-        MarkCanvas(ring: ClockRing(
+        MarkCanvas(ring: isStale ? ClockRing(style: .warning) : ClockRing(
             style: run.status == .running ? .running : .queued,
             minutes: run.lastRunAt.map { max(0, Int(now.timeIntervalSince($0) / 60)) },
             accelerator: run.accelerator

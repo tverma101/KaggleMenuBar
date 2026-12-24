@@ -40,7 +40,7 @@ enum DiagnosticReport {
             "Source: \(source.rawValue), using \(resolved)",
             "Kaggle CLI: \(kaggle)",
             "State: \(store.connectionState), \(store.runningCount) running, \(store.queuedCount) queued, "
-                + "\(store.notebooksChecked) notebooks checked, \(store.unavailableCount) unavailable",
+                + "\(store.notebooksChecked) notebooks checked, \(store.unavailableCount) unavailable, \(store.staleRuns.count) last known",
             "Last update: \(store.lastUpdated.map(timestamp) ?? "never"), failures in a row: \(store.failureStreak)",
         ]
         if let shown = store.errorMessage {

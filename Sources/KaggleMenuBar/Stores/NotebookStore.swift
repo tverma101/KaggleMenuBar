@@ -12,17 +12,21 @@ final class NotebookStore: ObservableObject {
     }
 
     enum SnapshotState: Equatable {
-        case checking, active, idle, failed
+        case checking, active, idle, degraded, failed
     }
 
     var snapshotState: SnapshotState {
         if errorMessage != nil { return .failed }
         if lastUpdated == nil { return .checking }
+        if unavailableCount > 0 { return .degraded }
         return activeRuns.isEmpty ? .idle : .active
     }
 
     @Published private(set) var connectionState: ConnectionState
     @Published private(set) var activeRuns: [NotebookRun] = []
+    /// Previously active runs whose current status is specifically unavailable.
+    /// Do not count them as running or use them for the menu bar's live clocks.
+    @Published private(set) var staleRuns: [NotebookRun] = []
     @Published private(set) var notebooksChecked = 0
     @Published private(set) var unavailableCount = 0
     @Published private(set) var lastUpdated: Date?
@@ -59,6 +63,7 @@ final class NotebookStore: ObservableObject {
         connectionState != .connected
             || lastUpdated == nil
             || errorMessage != nil
+            || unavailableCount > 0
             || !menuBarRuns.isEmpty
     }
 
@@ -279,6 +284,9 @@ final class NotebookStore: ObservableObject {
         let started = ContinuousClock.now
         do {
             let snapshot = try await cli.activitySnapshot()
+            let currentRefs = Set(snapshot.activeRuns.map(\.ref))
+            let staleRefs = snapshot.unavailableRefs.subtracting(currentRefs)
+            staleRuns = (activeRuns + staleRuns).filter { staleRefs.contains($0.ref) }
             activeRuns = snapshot.activeRuns
             notebooksChecked = snapshot.notebooksChecked
             unavailableCount = snapshot.unavailableCount

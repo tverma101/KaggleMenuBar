@@ -16,6 +16,7 @@ private actor FixtureCommands {
     func setList(_ list: String) { self.list = list }
     func setStatus(_ status: String, for ref: String) { statuses[ref] = status }
     func setFailure(_ result: ProcessResult, for ref: String) { failures[ref] = result }
+    func clearFailure(for ref: String) { failures[ref] = nil }
     func setHubResult(_ result: ProcessResult) { hubResult = result }
 
     func run(_ tool: KaggleCLI.Tool, _ arguments: [String], timeout: TimeInterval) async throws -> ProcessResult {
@@ -80,10 +81,20 @@ final class KaggleCLITests: XCTestCase {
         """#)
         XCTAssertEqual(snapshot.notebooksChecked, 98)
         XCTAssertEqual(snapshot.unavailableCount, 1)
+        XCTAssertTrue(snapshot.unavailableRefs.isEmpty, "Older hub payloads cannot identify which status was unavailable.")
         XCTAssertEqual(snapshot.activeRuns.first?.project, "MathNotes")
         XCTAssertEqual(snapshot.activeRuns.first?.status, .queued)
         XCTAssertNotNil(snapshot.activeRuns.first?.lastRunAt)
         XCTAssertEqual(snapshot.source, .hub)
+    }
+
+    func testNewHubReportsUnavailableReferences() throws {
+        let snapshot = try KaggleCLI.decodeHubSnapshot(#"""
+        {"activeRuns":[],"notebooksChecked":1,"unavailableCount":1,"unavailableRefs":["demo/fixture"]}
+        """#)
+        XCTAssertEqual(snapshot.unavailableRefs, ["demo/fixture"])
+        XCTAssertEqual(snapshot.unavailableCount, 1)
+        XCTAssertTrue(snapshot.activeRuns.isEmpty)
     }
 
     func testHubAcceleratorIsReadFromNamesAndMachineShapes() throws {
@@ -290,6 +301,38 @@ final class KaggleCLITests: XCTestCase {
         let snapshot = try await directCLI(fixture).activitySnapshot()
         XCTAssertEqual(snapshot.unavailableCount, 1)
         XCTAssertEqual(snapshot.activeRuns.map(\.ref), ["demo/running"])
+    }
+
+    func testDirectUnavailableStatusRechecksNextSnapshot() async throws {
+        let ref = "demo/fixture"
+        let clock = TestClock()
+        let fixture = FixtureCommands(list: listJSON([(ref, 20)]))
+        await fixture.setStatus("RUNNING", for: ref)
+        let cli = directCLI(fixture, now: { clock.now })
+        let original = try await cli.activitySnapshot()
+        XCTAssertEqual(original.activeRuns.map(\.ref), [ref])
+        XCTAssertEqual(original.activeRuns.first?.lastRunAt, clock.now)
+        clock.advance(by: 60)
+
+        await fixture.setFailure(ProcessResult(exitCode: 1, stdout: "",
+            stderr: "403 Client Error: Forbidden"), for: ref)
+        let unavailable = try await cli.activitySnapshot()
+        XCTAssertTrue(unavailable.activeRuns.isEmpty)
+        XCTAssertEqual(unavailable.unavailableRefs, [ref])
+        XCTAssertEqual(unavailable.unavailableCount, 1)
+
+        await fixture.clearFailure(for: ref)
+        clock.advance(by: 60)
+        let recovered = try await cli.activitySnapshot()
+        XCTAssertEqual(recovered.activeRuns.map(\.ref), [ref])
+        XCTAssertEqual(recovered.activeRuns.first?.lastRunAt, original.activeRuns.first?.lastRunAt)
+        XCTAssertTrue(recovered.unavailableRefs.isEmpty)
+        XCTAssertEqual(recovered.unavailableCount, 0)
+        await fixture.setStatus("COMPLETE", for: ref)
+        let completed = try await cli.activitySnapshot()
+        XCTAssertTrue(completed.activeRuns.isEmpty)
+        let requests = await fixture.statusReferences
+        XCTAssertEqual(requests, [ref, ref, ref, ref])
     }
 
     func testRunStartPrefersListedTimeUnlessItBelongsToAnEarlierRun() {

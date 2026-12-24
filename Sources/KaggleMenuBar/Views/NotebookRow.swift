@@ -5,6 +5,7 @@ struct NotebookRow: View {
     let now: Date
     /// The user filtered this run's hardware out of the menu bar.
     var hiddenFromMenuBar = false
+    var isStale = false
     let onOpen: (URL) -> Void
 
     @State private var isHovered = false
@@ -14,7 +15,7 @@ struct NotebookRow: View {
             if let url = run.kaggleURL { onOpen(url) }
         } label: {
             HStack(spacing: 10) {
-                RunRing(run: run, now: now)
+                RunRing(run: run, now: now, isStale: isStale)
 
                 VStack(alignment: .leading, spacing: 1) {
                     Text(run.title)
@@ -28,8 +29,8 @@ struct NotebookRow: View {
                             Text(project).foregroundStyle(.secondary).lineLimit(1)
                             Text("·").foregroundStyle(.tertiary)
                         }
-                        Text(run.status.label)
-                            .foregroundStyle(Color(nsColor: KaggleStyle.textColor(for: run.status)))
+                        Text(statusLabel)
+                            .foregroundStyle(Color(nsColor: isStale ? KaggleStyle.warningText : KaggleStyle.textColor(for: run.status)))
                         if let accelerator = run.accelerator {
                             Text("·").foregroundStyle(.tertiary)
                             Text(accelerator.label).foregroundStyle(.secondary)
@@ -77,19 +78,25 @@ struct NotebookRow: View {
     }
 
     private var accessibilityLabel: String {
-        var parts = [run.title, run.status.label]
+        var parts = [run.title, statusLabel]
         if let accelerator = run.accelerator { parts.append(accelerator.label) }
         if let elapsed { parts.append(elapsed) }
         if hiddenFromMenuBar { parts.append("hidden from the menu bar") }
         return parts.joined(separator: ", ")
     }
 
+    private var statusLabel: String {
+        isStale ? "Last known: \(run.status.label)" : run.status.label
+    }
+
     /// Time since Kaggle's last run timestamp, e.g. "47m" or "2h 14m".
     private var elapsed: String? {
-        run.lastRunAt.map { ElapsedTime.label(since: $0, now: now) }
+        guard !isStale else { return nil }
+        return run.lastRunAt.map { ElapsedTime.label(since: $0, now: now) }
     }
 
     private var lastRunHelp: String {
+        if isStale { return "\(run.ref)\nStatus unavailable; \(statusLabel)" }
         guard let start = run.lastRunAt else { return run.ref }
         return "\(run.ref)\nLast run started \(start.formatted(date: .omitted, time: .shortened))"
     }
