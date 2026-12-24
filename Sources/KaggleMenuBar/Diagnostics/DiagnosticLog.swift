@@ -108,9 +108,9 @@ enum Redactor {
     private static let rules: [(NSRegularExpression, String)] = [
         (#"KGAT_[A-Za-z0-9_]+"#, "[redacted]"),
         (#"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+"#, "$1[redacted]"),
-        // kaggle.json: {"username": "...", "key": "..."}
-        (#"("key"\s*:\s*")[^"]+"#, "$1[redacted]"),
-        (#"(?i)([\w-]*(?:api[_-]?key|token|secret|password)[\w-]*["']?\s*[=:]\s*["']?)[^\s"',;]+"#, "$1[redacted]"),
+        // JSON and Python-style mappings, plus quoted values with spaces or escaped quotes.
+        (#"(?i)(\b(?:key|[\w-]*(?:api[_-]?key|token|secret|password)[\w-]*)["']?\s*[=:]\s*)(["'])(?:\\.|(?!\2)[^\\])*\2"#, "$1$2[redacted]$2"),
+        (#"(?i)(\b(?:key|[\w-]*(?:api[_-]?key|token|secret|password)[\w-]*)["']?\s*[=:]\s*)[^\s"',;]+"#, "$1[redacted]"),
     ].map { pattern, template in
         (try! NSRegularExpression(pattern: pattern), template)
     }

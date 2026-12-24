@@ -378,6 +378,16 @@ final class CommandFailureTests: XCTestCase {
         XCTAssertFalse(result.detail.contains("0123abcd"))
         XCTAssertTrue(result.detail.contains("[redacted]"))
     }
+
+    func testQuotedCredentialsAndLegacyKeyAreRedacted() {
+        let input = #"ValueError: {'key': 'fixture-legacy-key', 'password': 'fixture secret words', "api_key": "fixture \"quoted\" secret", "token":"fixture-token"}; key=bare-fixture; status=failed"#
+        let output = Redactor.redact(input)
+        for leaked in ["fixture-legacy-key", "fixture secret words", "quoted", "fixture-token", "bare-fixture"] {
+            XCTAssertFalse(output.contains(leaked))
+        }
+        XCTAssertTrue(output.contains("status=failed"))
+    }
+
 }
 
 final class ProcessRunnerTests: XCTestCase {

@@ -62,9 +62,18 @@ REF_RE = re.compile(
 REDACTIONS = (
     (re.compile(r"KGAT_[A-Za-z0-9_]+"), "[redacted]"),
     (re.compile(r"(Bearer\s+)[A-Za-z0-9._~+/=-]+", re.IGNORECASE), r"\1[redacted]"),
+    # Quoted values may contain whitespace or escaped quote characters.
     (
         re.compile(
-            r"""([\w-]*(?:api[_-]?key|token|secret)[\w-]*["']?\s*[=:]\s*["']?)"""
+            r"""(\b(?:key|[\w-]*(?:api[_-]?key|token|secret|password)[\w-]*)["']?\s*[=:]\s*)(["'])"""
+            r"""(?:\\.|(?!\2)[^\\])*\2""",
+            re.IGNORECASE,
+        ),
+        r"\1\2[redacted]\2",
+    ),
+    (
+        re.compile(
+            r"""(\b(?:key|[\w-]*(?:api[_-]?key|token|secret|password)[\w-]*)["']?\s*[=:]\s*)"""
             r"""[^\s"',;]+""",
             re.IGNORECASE,
         ),

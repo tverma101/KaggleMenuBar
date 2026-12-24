@@ -389,6 +389,19 @@ class ErrorMessageTests(HubTestCase):
         self.assertIn("[redacted]", stderr)
         self.assertLessEqual(len(stderr.strip()) - len("kaggle-hub: "), 300)
 
+    def test_quoted_credentials_and_legacy_key_are_redacted(self):
+        output = (
+            "ValueError: {'key': 'fixture-legacy-key', "
+            "'password': 'fixture secret words', "
+            '"api_key": "fixture \\"quoted\\" secret", '
+            '"token":"fixture-token"}; key=bare-fixture; status=failed'
+        )
+        stderr = self.fail_list_with(output + "\n")
+        for leaked in ("fixture-legacy-key", "fixture secret words", "quoted",
+                       "fixture-token", "bare-fixture"):
+            self.assertNotIn(leaked, stderr)
+        self.assertIn("status=failed", stderr)
+
     def test_timeout_message(self):
         loader = importlib.machinery.SourceFileLoader("kaggle_hub_under_test", HUB)
         spec = importlib.util.spec_from_loader(loader.name, loader)
