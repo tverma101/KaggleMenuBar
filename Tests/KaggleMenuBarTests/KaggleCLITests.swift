@@ -387,6 +387,21 @@ final class CommandFailureTests: XCTestCase {
         }
         XCTAssertTrue(output.contains("status=failed"))
     }
+    func testTruncatedQuotedCredentialsAndOutputTailsAreRedacted() {
+        let secret = String(repeating: "fixture-secret ", count: 1400)
+        for ending in ["", "\\"] {
+            let input = "ValueError: api_key=\"" + secret + ending
+            let result = failure(stderr: input)
+            XCTAssertFalse(result.summary.contains("fixture-secret"))
+            XCTAssertFalse(result.detail.contains("fixture-secret"))
+            XCTAssertFalse(result.cause?.contains("fixture-secret") ?? false)
+            XCTAssertFalse(Redactor.tail(input, limit: 4000).contains("fixture-secret"))
+        }
+        let multiline = failure(stderr: "token=\"fixture-outer\nValueError: fixture-inner\"")
+        XCTAssertFalse(multiline.summary.contains("fixture-inner"))
+        XCTAssertFalse(multiline.detail.contains("fixture-outer"))
+    }
+
 
 }
 

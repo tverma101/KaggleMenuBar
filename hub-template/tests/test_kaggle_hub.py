@@ -402,6 +402,15 @@ class ErrorMessageTests(HubTestCase):
             self.assertNotIn(leaked, stderr)
         self.assertIn("status=failed", stderr)
 
+    def test_unterminated_and_multiline_credentials_are_redacted(self):
+        for ending in ("", "\\"):
+            with self.subTest(ending=ending):
+                stderr = self.fail_list_with('ValueError: api_key="fixture-unclosed' + ending)
+                self.assertNotIn("fixture-unclosed", stderr)
+        stderr = self.fail_list_with('token="fixture-outer\nValueError: fixture-inner"')
+        self.assertNotIn("fixture-outer", stderr)
+        self.assertNotIn("fixture-inner", stderr)
+
     def test_timeout_message(self):
         loader = importlib.machinery.SourceFileLoader("kaggle_hub_under_test", HUB)
         spec = importlib.util.spec_from_loader(loader.name, loader)

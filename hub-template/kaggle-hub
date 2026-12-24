@@ -66,7 +66,7 @@ REDACTIONS = (
     (
         re.compile(
             r"""(\b(?:key|[\w-]*(?:api[_-]?key|token|secret|password)[\w-]*)["']?\s*[=:]\s*)(["'])"""
-            r"""(?:\\.|(?!\2)[^\\])*\2""",
+            r"""(?:\\[\s\S]|(?!\2)[^\\])*(?:\2|\\?\Z)""",
             re.IGNORECASE,
         ),
         r"\1\2[redacted]\2",
@@ -102,7 +102,7 @@ def clean_message(text):
 
 def extract_error(output, returncode):
     """Pick an error message from the END of CLI output, never the start."""
-    lines = [line.rstrip() for line in output.splitlines() if line.strip()]
+    lines = [line.rstrip() for line in redact(output).splitlines() if line.strip()]
     for line in reversed(lines):
         if EXCEPTION_RE.match(line):
             return clean_message(line)

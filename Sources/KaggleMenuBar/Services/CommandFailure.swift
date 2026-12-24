@@ -43,11 +43,12 @@ struct CommandFailure: Sendable, Equatable {
         self.command = command
         exitCode = result.exitCode
         let output = Self.normalized(result.stdout + "\n" + result.stderr)
-        detail = String(Redactor.redact(output).suffix(Self.detailLimit))
+        let redactedOutput = Redactor.redact(output)
+        detail = String(redactedOutput.suffix(Self.detailLimit))
         retryAfter = Self.retrySeconds(in: output)
 
-        let lastLine = Self.lastMeaningfulLine(in: output)
-        let kind = result.timedOut ? .transient : Self.kind(of: output, lastLine: lastLine)
+        let lastLine = Self.lastMeaningfulLine(in: redactedOutput)
+        let kind = result.timedOut ? .transient : Self.kind(of: output, lastLine: Self.lastMeaningfulLine(in: output))
         self.kind = kind
 
         let summary: String
@@ -58,7 +59,7 @@ struct CommandFailure: Sendable, Equatable {
         }
         let shown = Redactor.redact(summary)
         self.summary = shown
-        cause = lastLine.map(Redactor.redact).flatMap { $0 == shown ? nil : String($0.prefix(500)) }
+        cause = lastLine.flatMap { $0 == shown ? nil : String($0.prefix(500)) }
     }
 
     // MARK: - Reading the output
