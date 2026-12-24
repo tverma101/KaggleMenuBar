@@ -116,6 +116,69 @@ final class NotebookStoreTests: XCTestCase {
         }
     }
 
+    func testUnavailableRunRemainsLastKnownWithoutClaimingItIsRunning() async {
+        let unavailable = NotebookRun(ref: "demo/unknown", title: "Unknown", status: .running)
+        let finished = NotebookRun(ref: "demo/done", title: "Done", status: .running)
+        let partial = ActivitySnapshot(activeRuns: [], notebooksChecked: 2, unavailableCount: 1,
+                                       unavailableRefs: [unavailable.ref])
+        await withStore([
+            .snapshot(ActivitySnapshot(activeRuns: [unavailable, finished], notebooksChecked: 2)),
+            .snapshot(partial),
+            .snapshot(partial),
+            .snapshot(ActivitySnapshot(activeRuns: [], notebooksChecked: 2)),
+        ]) { store, _ in
+            await store.refresh()
+            XCTAssertEqual(store.runningCount, 2)
+            for _ in 0..<2 {
+                await store.refresh()
+                XCTAssertEqual(store.snapshotState, .degraded)
+                XCTAssertTrue(store.isStatusItemVisible)
+                XCTAssertEqual(store.staleRuns, [unavailable], "Retain only the specifically unavailable run.")
+                XCTAssertEqual(store.runningCount, 0)
+                XCTAssertTrue(store.menuBarRuns.isEmpty)
+                let pill = StatusItemController.pillModel(for: store, now: Date())
+                XCTAssertTrue(pill.showsWarning)
+                XCTAssertTrue(pill.indicators.isEmpty)
+            }
+            await store.refresh()
+            XCTAssertEqual(store.snapshotState, .idle)
+            XCTAssertTrue(store.staleRuns.isEmpty)
+            XCTAssertFalse(store.isStatusItemVisible)
+        }
+    }
+
+    func testUnavailableFirstSnapshotDoesNotInventAnyRunningNotebooks() async {
+        let ref = "demo/unknown"
+        let partial = ActivitySnapshot(activeRuns: [], notebooksChecked: 1, unavailableCount: 1,
+                                       unavailableRefs: [ref])
+        await withStore([.snapshot(partial)]) { store, _ in
+            await store.refresh()
+            XCTAssertEqual(store.snapshotState, .degraded)
+            XCTAssertTrue(store.isStatusItemVisible)
+            XCTAssertTrue(store.staleRuns.isEmpty)
+            XCTAssertTrue(store.activeRuns.isEmpty)
+        }
+    }
+
+    func testPartialLegacyHubCountWarnsWithoutGuessingWhichRunIsStale() async {
+        let old = NotebookRun(ref: "demo/old", title: "Old", status: .running)
+        let fresh = NotebookRun(ref: "demo/fresh", title: "Fresh", status: .queued)
+        await withStore([
+            .snapshot(ActivitySnapshot(activeRuns: [old], notebooksChecked: 2)),
+            .snapshot(ActivitySnapshot(activeRuns: [fresh], notebooksChecked: 2, unavailableCount: 1)),
+        ]) { store, _ in
+            await store.refresh()
+            await store.refresh()
+            XCTAssertEqual(store.snapshotState, .degraded)
+            XCTAssertEqual(store.activeRuns, [fresh])
+            XCTAssertTrue(store.staleRuns.isEmpty, "A count alone must not guess the unavailable identity.")
+            XCTAssertTrue(store.isStatusItemVisible)
+            let pill = StatusItemController.pillModel(for: store, now: Date())
+            XCTAssertTrue(pill.showsWarning)
+            XCTAssertEqual(pill.indicators.count, 1)
+        }
+    }
+
     func testRepeatedFailureIsVisibleAndSuccessfulIdleRetryHidesIt() async {
         await withStore([.snapshot(idle), .failure, .failure, .snapshot(idle)]) { store, _ in
             await store.refresh()

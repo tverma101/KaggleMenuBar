@@ -150,7 +150,7 @@ class SnapshotTests(HubTestCase):
         result = self.snapshot()
 
         self.assertEqual(
-            set(result), {"activeRuns", "notebooksChecked", "unavailableCount", "checkedAt"}
+            set(result), {"activeRuns", "notebooksChecked", "unavailableCount", "unavailableRefs", "checkedAt"}
         )
         self.assertIsInstance(result["notebooksChecked"], int)
         self.assertEqual(result["notebooksChecked"], 3)
@@ -236,6 +236,26 @@ class SnapshotTests(HubTestCase):
         started = to_epoch(result["activeRuns"][0]["lastRunAt"])
         self.assertAlmostEqual(started, now - 3600, delta=2)
 
+    def test_recovered_status_keeps_last_known_start_of_same_listed_run(self):
+        ref = "synthetic/repushed"
+        old = listed(hours_ago(20))
+        self.state_dir.mkdir(mode=0o700)
+        now = datetime.now(timezone.utc).timestamp()
+        (self.state_dir / "state.json").write_text(json.dumps({
+            "notebooks": {ref: {"status": "RUNNING", "checked_at": now - 60,
+                                "listed": old, "first_active": now - 3600}},
+            "tracked": {},
+        }))
+        self.set_list([(ref, "Fixture", old)])
+        self.write("status_synthetic__repushed.err", "403 Client Error: Forbidden\n")
+        self.write("status_synthetic__repushed.rc", "1")
+        self.assertEqual(self.snapshot()["activeRuns"], [])
+        self.write("status_synthetic__repushed.err", "")
+        self.write("status_synthetic__repushed.rc", "0")
+        self.set_status(ref, "RUNNING")
+        recovered = self.snapshot()["activeRuns"][0]
+        self.assertAlmostEqual(to_epoch(recovered["lastRunAt"]), now - 3600, delta=2)
+
     def test_old_notebook_is_never_checked(self):
         self.set_list([("alice/old", "O", listed(hours_ago(72)))])
         result = self.snapshot()
@@ -289,6 +309,41 @@ class SnapshotTests(HubTestCase):
         result = self.snapshot()
         self.assertEqual(result["unavailableCount"], 1)
         self.assertEqual([r["ref"] for r in result["activeRuns"]], ["alice/live"])
+
+    def test_unavailable_status_rechecks_next_snapshot(self):
+        ref = "synthetic/fixture"
+        self.set_list([(ref, "Fixture", listed(hours_ago(1)))])
+        self.set_status(ref, "RUNNING")
+        self.assertEqual(self.snapshot()["activeRuns"][0]["status"], "RUNNING")
+
+        self.write("status_synthetic__fixture.err", "403 Client Error: Forbidden\n")
+        self.write("status_synthetic__fixture.rc", "1")
+        self.write("status_synthetic__fixture.out", "")
+        unavailable = self.snapshot()
+        self.assertEqual(unavailable["activeRuns"], [], "Unknown status is not a confirmed active run.")
+        self.assertEqual(unavailable["unavailableCount"], 1)
+
+        # No clock advance: recover on the very next ordinary snapshot, not
+        # only when the periodic recency check would eventually fire.
+        self.write("status_synthetic__fixture.err", "")
+        self.write("status_synthetic__fixture.rc", "0")
+        self.set_status(ref, "RUNNING")
+        recovered = self.snapshot()
+        self.assertEqual(len(self.status_calls(ref)), 3)
+        self.assertEqual([run["ref"] for run in recovered["activeRuns"]], [ref])
+        self.assertEqual(recovered["unavailableCount"], 0)
+
+    def test_unavailable_refs_identify_only_inaccessible_notebooks(self):
+        self.set_list([
+            ("synthetic/inaccessible", "Unknown", listed(hours_ago(1))),
+            ("synthetic/active", "Live", listed(hours_ago(1))),
+        ])
+        self.write("status_synthetic__inaccessible.err", "404 Client Error: Not Found\n")
+        self.write("status_synthetic__inaccessible.rc", "1")
+        self.set_status("synthetic/active", "RUNNING")
+        result = self.snapshot()
+        self.assertEqual(result["unavailableRefs"], ["synthetic/inaccessible"])
+        self.assertEqual([r["ref"] for r in result["activeRuns"]], ["synthetic/active"])
 
     def test_unrecognized_status_is_an_error(self):
         self.set_list([("alice/nb", "N", listed(hours_ago(1)))])

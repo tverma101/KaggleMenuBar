@@ -133,14 +133,17 @@ struct KaggleCLI: KaggleActivityProviding {
             let activeRuns: [Run]
             let notebooksChecked: Int
             let unavailableCount: Int?
+            let unavailableRefs: [String]?
         }
         let snapshot = try JSONDecoder().decode(SharedSnapshot.self, from: Data(output.utf8))
+        let unavailableRefs = Set(snapshot.unavailableRefs ?? [])
         return ActivitySnapshot(activeRuns: snapshot.activeRuns.map {
             NotebookRun(ref: $0.ref, title: $0.title, status: $0.status,
                         lastRunAt: KaggleTimestamp.date(from: $0.lastRunAt), project: $0.project,
                         accelerator: Accelerator(kaggleName: $0.accelerator))
-        }, notebooksChecked: snapshot.notebooksChecked, unavailableCount: snapshot.unavailableCount ?? 0,
-           source: .hub)
+        }, notebooksChecked: snapshot.notebooksChecked,
+           unavailableCount: max(snapshot.unavailableCount ?? 0, unavailableRefs.count),
+           unavailableRefs: unavailableRefs, source: .hub)
     }
 
     // MARK: - Direct mode
@@ -171,7 +174,7 @@ struct KaggleCLI: KaggleActivityProviding {
             let status = try await status(of: notebook)
             await direct.record(status, for: notebook, at: now())
         }
-        let (runs, unavailable) = await direct.finishPoll(listing: notebooks, now: now())
+        let (runs, unavailableRefs) = await direct.finishPoll(listing: notebooks, now: now())
 
         return ActivitySnapshot(
             activeRuns: runs.sorted { lhs, rhs in
@@ -181,7 +184,8 @@ struct KaggleCLI: KaggleActivityProviding {
                 return lhs.status == .running
             },
             notebooksChecked: notebooks.count,
-            unavailableCount: unavailable,
+            unavailableCount: unavailableRefs.count,
+            unavailableRefs: unavailableRefs,
             source: .direct
         )
     }
@@ -392,7 +396,7 @@ actor DirectModeState {
     private var entries: [String: Entry] = [:]
     private var previouslyListed: Set<String>?
 
-    /// Active notebooks every poll; a notebook whose run time changed or that
+    /// Active and unavailable notebooks every poll; a notebook whose run time changed or that
     /// newly appeared; never-checked notebooks run within 13 hours; and the
     /// five newest run within a day, at most every two minutes.
     func notebooksToCheck(_ notebooks: [NotebookMetadata], now: Date) -> [NotebookMetadata] {
@@ -414,6 +418,7 @@ actor DirectModeState {
                 return runRecently || isNew || isRecent
             }
             if case .active = entry.status { return true }
+            if entry.status == .unavailable { return true }
             if entry.listedRunTime != notebook.lastRunTime { return true }
             return isRecent && now.timeIntervalSince(entry.checkedAt) > Self.recheckAge
         }
@@ -423,17 +428,25 @@ actor DirectModeState {
         let previous = entries[notebook.ref]
         var activeSince: Date?
         if case .active = status {
-            activeSince = previous?.activeSince ?? now
+            if previous?.status == .unavailable, previous?.listedRunTime != notebook.lastRunTime {
+                activeSince = now
+            } else {
+                activeSince = previous?.activeSince ?? now
+            }
+        } else if status == .unavailable, previous?.listedRunTime == notebook.lastRunTime {
+            // Keep the start estimate for the same listed run without
+            // treating an unavailable status as a confirmed active one.
+            activeSince = previous?.activeSince
         }
         entries[notebook.ref] = Entry(listedRunTime: notebook.lastRunTime, status: status,
                                       checkedAt: now, activeSince: activeSince)
     }
 
-    /// The active runs among the listed notebooks, and how many are unavailable.
-    func finishPoll(listing notebooks: [NotebookMetadata], now: Date) -> (runs: [NotebookRun], unavailable: Int) {
+    /// The active runs among the listed notebooks, and those whose status is unavailable.
+    func finishPoll(listing notebooks: [NotebookMetadata], now: Date) -> (runs: [NotebookRun], unavailableRefs: Set<String>) {
         previouslyListed = Set(notebooks.map(\.ref))
         var runs: [NotebookRun] = []
-        var unavailable = 0
+        var unavailable: Set<String> = []
         for notebook in notebooks {
             guard let entry = entries[notebook.ref] else { continue }
             switch entry.status {
@@ -446,7 +459,7 @@ actor DirectModeState {
                                              activeSince: entry.activeSince)
                 ))
             case .unavailable:
-                unavailable += 1
+                unavailable.insert(notebook.ref)
             case .finished:
                 break
             }

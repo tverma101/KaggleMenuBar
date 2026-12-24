@@ -19,7 +19,7 @@ Each active notebook is a circle on a graphite capsule, beside Kaggle's k:
 - **The glyph is the hardware.** A chip for CPU, a graphics card for GPU, four tiles for TPU. Only kaggle-hub reports the hardware (see [below](#cpu-gpu-and-tpu)); without it the circle is plain.
 - **Circles stack.** Running notebooks come first, longest first, and the first circle sits on top. Up to four fit; with more, the fourth becomes a pale `+N`, so eight notebooks take no more room than four.
 - **The time** is how long the longest notebook has been going: `now`, `47m`, `2h45`, `11h`.
-- A hollow ring means the first check is still running. A wheat `!` means the last check failed; the last known runs stay on screen and the panel says what went wrong.
+- A hollow ring means the first check is still running. A wheat `!` means the last check failed or some notebook statuses are unavailable. An incomplete check does not hide the menu bar item; matching previous runs with unavailable statuses appear as **Last known** in the panel, not as confirmed running.
 
 Click the item for a panel listing each notebook with its status, hardware, elapsed time and project. Select a row to open the notebook on Kaggle.
 
@@ -55,7 +55,7 @@ Direct mode has one blind spot: if you re-run a notebook whose previous run was 
 
 ## CPU, GPU and TPU
 
-The panel's **Show** menu chooses which runs appear in the menu bar: CPU runs, GPU runs and TPU runs can each be switched off. The panel still lists every run and marks hidden ones with a crossed-out eye. When every active run is hidden, the item hides as it does when nothing is running; the panel stays open so you can switch one back, and opening KaggleMenuBar again from Spotlight or Finder brings it back later.
+The panel's **Show** menu chooses which runs appear in the menu bar: CPU runs, GPU runs and TPU runs can each be switched off. The panel still lists every run and marks hidden ones with a crossed-out eye. After a complete check, when every active run is hidden, the item hides as it does when nothing is running; the panel stays open so you can switch one back, and opening KaggleMenuBar again from Spotlight or Finder brings it back later.
 
 Kaggle's notebook list does not say which hardware a run uses, so the app knows it only when kaggle-hub reports it. With the reference hub, pass it when you track a push:
 
