@@ -112,8 +112,8 @@ struct KaggleCLI: KaggleActivityProviding {
             return try Self.decodeHubSnapshot(result.stdout)
         } catch {
             log.record("hub_output_unreadable", [
-                "stdout_tail": String(result.stdout.suffix(4000)),
-                "stderr_tail": String(result.stderr.suffix(4000)),
+                "stdout_tail": Redactor.tail(result.stdout, limit: 4000),
+                "stderr_tail": Redactor.tail(result.stderr, limit: 4000),
             ])
             throw KaggleCLIError.unreadableHubSnapshot
         }
@@ -260,8 +260,8 @@ struct KaggleCLI: KaggleActivityProviding {
             "timed_out": result.timedOut,
             "kind": failure.kind.rawValue,
             "summary": failure.summary,
-            "stderr_tail": String(result.stderr.suffix(CommandFailure.detailLimit)),
-            "stdout_tail": String(result.stdout.suffix(4000)),
+            "stderr_tail": Redactor.tail(result.stderr, limit: CommandFailure.detailLimit),
+            "stdout_tail": Redactor.tail(result.stdout, limit: 4000),
         ]
         if case let .hub(url) = tool { fields["hub"] = url.path }
         if let cause = failure.cause { fields["cause"] = cause }

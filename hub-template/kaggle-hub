@@ -62,9 +62,18 @@ REF_RE = re.compile(
 REDACTIONS = (
     (re.compile(r"KGAT_[A-Za-z0-9_]+"), "[redacted]"),
     (re.compile(r"(Bearer\s+)[A-Za-z0-9._~+/=-]+", re.IGNORECASE), r"\1[redacted]"),
+    # Quoted values may contain whitespace or escaped quote characters.
     (
         re.compile(
-            r"""([\w-]*(?:api[_-]?key|token|secret)[\w-]*["']?\s*[=:]\s*["']?)"""
+            r"""(\b(?:key|[\w-]*(?:api[_-]?key|token|secret|password)[\w-]*)["']?\s*[=:]\s*)(["'])"""
+            r"""(?:\\[\s\S]|(?!\2)[^\\])*(?:\2|\\?\Z)""",
+            re.IGNORECASE,
+        ),
+        r"\1\2[redacted]\2",
+    ),
+    (
+        re.compile(
+            r"""(\b(?:key|[\w-]*(?:api[_-]?key|token|secret|password)[\w-]*)["']?\s*[=:]\s*)"""
             r"""[^\s"',;]+""",
             re.IGNORECASE,
         ),
@@ -93,7 +102,7 @@ def clean_message(text):
 
 def extract_error(output, returncode):
     """Pick an error message from the END of CLI output, never the start."""
-    lines = [line.rstrip() for line in output.splitlines() if line.strip()]
+    lines = [line.rstrip() for line in redact(output).splitlines() if line.strip()]
     for line in reversed(lines):
         if EXCEPTION_RE.match(line):
             return clean_message(line)
