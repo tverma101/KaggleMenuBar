@@ -22,6 +22,35 @@ enum KaggleStyle {
     private static let queuedText = adaptive(light: srgb(0x825C2F), dark: srgb(0xC9AB7A))
     static let warningText = adaptive(light: srgb(0x7A6832), dark: srgb(0xCFBD80))
 
+    /// How long a session took to get, from quiet green through amber to deep
+    /// red at two hours. Seconds.
+    private static let heat: [(wait: Double, color: NSColor)] = [
+        (120, adaptive(light: srgb(0xB4CBA5), dark: srgb(0x4B6340))),
+        (600, srgb(0xD3B75F)), (1800, srgb(0xDB8A45)), (3600, srgb(0xD0573D)), (7200, srgb(0xB02A2E)),
+    ]
+
+    static func heat(_ wait: Double) -> NSColor {
+        guard let upper = heat.firstIndex(where: { wait < $0.wait }) else { return heat[heat.count - 1].color }
+        guard upper > 0 else { return heat[0].color }
+        let (from, to) = (heat[upper - 1], heat[upper])
+        let share = (wait - from.wait) / (to.wait - from.wait)
+        return NSColor(name: nil) { appearance in
+            var mixed = from.color
+            appearance.performAsCurrentDrawingAppearance {
+                // Resolved first: blending keeps no light and dark versions.
+                let start = from.color.usingColorSpace(.sRGB) ?? from.color
+                mixed = start.blended(withFraction: share, of: to.color.usingColorSpace(.sRGB) ?? to.color) ?? start
+            }
+            return mixed
+        }
+    }
+
+    /// Text on `heat`: dark on its light middle, light on red. The green end
+    /// follows the panel.
+    static func onHeat(_ wait: Double) -> NSColor {
+        wait < 300 ? .labelColor : wait < 2700 ? ink : .white
+    }
+
     static func textColor(for status: NotebookRunStatus) -> NSColor {
         switch status {
         case .queued: queuedText

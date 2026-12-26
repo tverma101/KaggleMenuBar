@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -150,7 +151,7 @@ class SnapshotTests(HubTestCase):
         result = self.snapshot()
 
         self.assertEqual(
-            set(result), {"activeRuns", "notebooksChecked", "unavailableCount", "checkedAt"}
+            set(result), {"activeRuns", "notebooksChecked", "unavailableCount", "checkedAt", "queue"}
         )
         self.assertIsInstance(result["notebooksChecked"], int)
         self.assertEqual(result["notebooksChecked"], 3)
@@ -161,7 +162,7 @@ class SnapshotTests(HubTestCase):
         runs = {run["ref"]: run for run in result["activeRuns"]}
         self.assertEqual(set(runs), {"alice/running-nb", "alice/queued-nb"})
         for run in runs.values():
-            self.assertEqual(set(run), {"ref", "title", "status", "lastRunAt", "project", "accelerator"})
+            self.assertEqual(set(run), {"ref", "title", "status", "lastRunAt", "project", "accelerator", "queueEstimate"})
             self.assertRegex(run["lastRunAt"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}$")
             self.assertIsNone(run["project"])
             self.assertIsNone(run["accelerator"])
@@ -493,6 +494,113 @@ class TrackTests(HubTestCase):
                          [("alice/fresh", "QUEUED")])
         self.assertAlmostEqual(to_epoch(result["activeRuns"][0]["lastRunAt"]),
                                tracked["trackedAt"], places=5)
+
+
+class QueueHistoryTests(HubTestCase):
+    REF = "me/waiting"
+
+    def age_waits(self, seconds):
+        """Move recorded pushes and sightings into the past."""
+        path = self.state_dir / "state.json"
+        state = json.loads(path.read_text())
+        for entry in state["queue_history"]:
+            entry["queued_at"] -= seconds
+            if entry["last_queued_at"]:
+                entry["last_queued_at"] -= seconds
+        path.write_text(json.dumps(state))
+
+    def test_wait_runs_from_track_to_the_listed_session_start(self):
+        self.set_list([(self.REF, "w", listed(hours_ago(5)))])
+        self.set_status(self.REF, "QUEUED")
+        self.run_hub("track", self.REF, "--accelerator", "GPU")
+        self.snapshot()
+        self.age_waits(1500)
+        self.assertEqual(self.snapshot()["queue"]["accelerators"]["GPU"]["demand"]["level"], "high")
+        self.age_waits(300)
+        self.set_list([(self.REF, "w", listed(hours_ago(100 / 3600)))])
+        self.set_status(self.REF, "RUNNING")
+        gpu = self.snapshot()["queue"]["accelerators"]["GPU"]
+        self.assertEqual((gpu["runs"], gpu["delayedRuns"]), (1, 1))
+        self.assertAlmostEqual(gpu["p50"], 1700, delta=5)
+        self.assertEqual(sum(block["runs"] for block in gpu["byHour"]), 1)
+        self.assertEqual(len(gpu["byHour"]), 8)
+        self.assertEqual(len(gpu["byWeekday"]), 7)
+        self.assertEqual(json.loads(self.run_hub("queue-stats").stdout)["accelerators"]["GPU"]["runs"], 1)
+
+    def test_a_run_cancelled_while_queued_got_no_session_and_a_later_push_starts_over(self):
+        self.set_list([(self.REF, "w", listed(hours_ago(5)))])
+        self.set_status(self.REF, "QUEUED")
+        self.run_hub("track", self.REF, "--accelerator", "GPU")
+        self.age_waits(1500)
+        self.snapshot()
+        self.set_status(self.REF, "CANCEL_ACKNOWLEDGED")
+        gpu = self.snapshot()["queue"]["accelerators"]["GPU"]
+        self.assertEqual((gpu["runs"], gpu["byWeek"]), (0, []))
+        self.assertEqual((gpu["demand"]["level"], gpu["demand"]["cancelled"]), ("high", True))
+        self.assertAlmostEqual(gpu["demand"]["longestWait"], 1500, delta=5)
+        self.run_hub("track", self.REF, "--accelerator", "GPU")
+        self.age_waits(7200)
+        self.run_hub("track", self.REF, "--accelerator", "GPU")
+        state = json.loads((self.state_dir / "state.json").read_text())
+        waiting = [e for e in state["queue_history"] if e["started_at"] is None]
+        self.assertEqual(len(waiting), 1)
+        self.assertLess(time.time() - waiting[0]["queued_at"], 60)
+
+    def test_queued_run_reports_how_much_longer_similar_runs_took(self):
+        self.set_list([(self.REF, "w", listed(hours_ago(5)))])
+        self.set_status(self.REF, "QUEUED")
+        self.run_hub("track", self.REF, "--accelerator", "GPU")
+        self.age_waits(300)
+        path = self.state_dir / "state.json"
+        state = json.loads(path.read_text())
+        start = time.time() - 86400
+        state["queue_history"] += [{"ref": f"me/{i}", "accelerator": "GPU", "queued_at": start,
+                                    "started_at": start + 300 + 600 * i, "last_queued_at": None} for i in range(1, 6)]
+        path.write_text(json.dumps(state))
+        estimate = self.snapshot()["activeRuns"][0]["queueEstimate"]
+        self.assertEqual(estimate["runs"], 5)
+        self.assertAlmostEqual(estimate["p50"], 1800, delta=10)
+
+    def test_registering_a_finished_notebook_records_no_wait(self):
+        self.set_list([(self.REF, "w", listed(hours_ago(5)))])
+        self.set_status(self.REF, "COMPLETE")
+        self.run_hub("track", self.REF, "--accelerator", "GPU")
+        self.assertEqual(self.snapshot()["queue"]["accelerators"], {})
+
+    def record(self, *waits):
+        """Finished GPU waits as (start, seconds)."""
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        (self.state_dir / "state.json").write_text(json.dumps({"version": 1, "queue_history": [
+            {"ref": f"me/{i}", "accelerator": "GPU", "queued_at": at.timestamp(),
+             "started_at": at.timestamp() + seconds, "last_queued_at": None} for i, (at, seconds) in enumerate(waits)]}))
+        return json.loads(self.run_hub("queue-stats").stdout)["accelerators"]["GPU"]
+
+    def test_a_wait_marks_every_block_it_ran_through(self):
+        eight = (datetime.now() - timedelta(days=3)).replace(hour=8, minute=0, second=0, microsecond=0)
+        gpu = self.record((eight, 4 * 3600 + 60))
+        self.assertEqual([(cell["hour"], cell["busyDays"], cell["busyWait"]) for cell in gpu["byWeek"]],
+                         [(6, 1, 14460), (9, 1, 10860)])
+        self.assertEqual(gpu["runs"], 1)
+
+    def test_a_burst_of_quick_runs_is_one_vote_for_its_day(self):
+        three = (datetime.now() - timedelta(days=3)).replace(hour=15, minute=0, second=0, microsecond=0)
+        gpu = self.record(*[(three + timedelta(minutes=m), 3) for m in range(20)],
+                          (three - timedelta(days=7), 2700), (three - timedelta(days=14), 2700))
+        cell = gpu["byWeek"][0]
+        self.assertEqual((cell["runs"], cell["days"], cell["busyDays"], cell["busyWait"]), (22, 3, 2, 2700))
+        self.assertEqual(cell["avgWait"], 1801)
+
+    def test_demand_follows_the_latest_evidence(self):
+        now = datetime.now()
+        long = (now - timedelta(hours=2), 3600)
+        busy = self.record(long)["demand"]
+        self.assertEqual((busy["level"], busy["waiting"], busy["longestWait"]), ("high", False, 3600))
+        self.assertAlmostEqual(busy["age"], 3600, delta=30)
+        self.assertEqual(self.record(long, (now - timedelta(minutes=5), 3))["demand"]["level"], "low")
+
+    def test_fresh_is_accepted(self):
+        self.set_list([])
+        self.assertEqual(self.run_hub("monitor-snapshot", "--fresh").returncode, 0)
 
 
 if __name__ == "__main__":

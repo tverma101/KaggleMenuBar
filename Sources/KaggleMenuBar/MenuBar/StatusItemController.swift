@@ -97,6 +97,7 @@ final class StatusItemController: NSObject {
                             y: visible.maxY + 5, width: StatusPopover.width, height: 0)
         }
         panel.open(below: anchor)
+        Task { await store.panelOpened() }
         logger.info("Opened status panel; item shown=\(self.isShown, privacy: .public)")
     }
 

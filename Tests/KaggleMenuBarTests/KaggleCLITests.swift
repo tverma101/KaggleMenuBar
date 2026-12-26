@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import XCTest
 @testable import KaggleMenuBar
@@ -10,17 +11,26 @@ private actor FixtureCommands {
     var hubResult = ProcessResult(exitCode: 0, stdout: #"{"activeRuns":[],"notebooksChecked":0}"#, stderr: "")
     private(set) var statusReferences: [String] = []
     private(set) var tools: [KaggleCLI.Tool] = []
+    private(set) var hubArguments: [[String]] = []
+    var hubRejectsFresh = false
 
     init(list: String) { self.list = list }
 
     func setList(_ list: String) { self.list = list }
     func setStatus(_ status: String, for ref: String) { statuses[ref] = status }
     func setFailure(_ result: ProcessResult, for ref: String) { failures[ref] = result }
+    func rejectFresh() { hubRejectsFresh = true }
     func setHubResult(_ result: ProcessResult) { hubResult = result }
 
     func run(_ tool: KaggleCLI.Tool, _ arguments: [String], timeout: TimeInterval) async throws -> ProcessResult {
         tools.append(tool)
-        if case .hub = tool { return hubResult }
+        if case .hub = tool {
+            hubArguments.append(arguments)
+            if hubRejectsFresh, arguments.contains("--fresh") {
+                return ProcessResult(exitCode: 2, stdout: "", stderr: "kaggle-hub: unrecognized arguments: --fresh")
+            }
+            return hubResult
+        }
         if arguments.starts(with: ["kernels", "list"]) { return ProcessResult(exitCode: 0, stdout: list, stderr: "") }
         guard arguments.count == 3, arguments.starts(with: ["kernels", "status"]),
               !arguments[2].isEmpty else {
@@ -84,6 +94,116 @@ final class KaggleCLITests: XCTestCase {
         XCTAssertEqual(snapshot.activeRuns.first?.status, .queued)
         XCTAssertNotNil(snapshot.activeRuns.first?.lastRunAt)
         XCTAssertEqual(snapshot.source, .hub)
+    }
+
+    func testFreshCheckFallsBackForAHubThatPredatesIt() async throws {
+        let fixture = FixtureCommands(list: "[]")
+        let cli = KaggleCLI(source: .hub, command: { tool, args, timeout in try await fixture.run(tool, args, timeout: timeout) },
+                            pause: {}, locateHub: { URL(fileURLWithPath: "/tmp/kaggle-hub") }, log: log)
+        _ = try await cli.activitySnapshot(fresh: true)
+        await fixture.rejectFresh()
+        _ = try await cli.activitySnapshot(fresh: true)
+        let arguments = await fixture.hubArguments
+        XCTAssertEqual(arguments, [["monitor-snapshot", "--fresh"], ["monitor-snapshot", "--fresh"], ["monitor-snapshot"]])
+    }
+
+    func testQueueHistoryIsReadAndAnUnknownShapeKeepsTheRuns() throws {
+        let snapshot = try KaggleCLI.decodeHubSnapshot(#"""
+        {"activeRuns":[],"notebooksChecked":1,"queue":{"days":90,"blockHours":3,"accelerators":{"GPU":{
+          "runs":9,"delayedRuns":3,"p50":3,"p75":5,"p90":1151,
+          "byHour":[{"hour":0,"runs":0,"p75":null},{"hour":9,"runs":5,"p75":2158},{"hour":21,"runs":2,"p75":9000}],
+          "byWeekday":[{"weekday":0,"runs":9,"p75":5}],
+          "demand":{"level":null,"longestWait":null,"recentRuns":0}}}}}
+        """#)
+        let queue = try XCTUnwrap(snapshot.queue)
+        XCTAssertEqual(queue.available, [.gpu])
+        let blocks = QueueBlock.blocks(try XCTUnwrap(queue.summary(for: .gpu)), by: .hour, blockHours: 3)
+        XCTAssertEqual(blocks.map(\.name), ["9 AM–12 PM", "9 PM–12 AM"], "a block without runs has no wait")
+        XCTAssertEqual(blocks.map(\.average), [2158, 9000], "older hubs send only the 75th percentile")
+
+        let odd = try KaggleCLI.decodeHubSnapshot(#"{"activeRuns":[],"notebooksChecked":7,"queue":{"days":"?"}}"#)
+        XCTAssertNil(odd.queue)
+        XCTAssertEqual(odd.notebooksChecked, 7)
+    }
+
+    func testWeekGridAndQueueEstimateAreReadWhenTheHubSendsThem() throws {
+        let snapshot = try KaggleCLI.decodeHubSnapshot(#"""
+        {"activeRuns":[{"ref":"a/1","title":"1","status":"QUEUED","lastRunAt":null,"project":null,"accelerator":"GPU",
+          "queueEstimate":{"p50":900,"p75":1800,"runs":12}},
+          {"ref":"a/2","title":"2","status":"QUEUED","lastRunAt":null,"project":null}],
+         "notebooksChecked":2,"queue":{"days":90,"blockHours":3,"accelerators":{"GPU":{
+          "runs":5,"delayedRuns":4,"p50":3,"p75":5,"p90":1151,"byHour":[],"byWeekday":[],
+          "byWeek":[{"weekday":2,"hour":9,"runs":4,"p75":11375,"days":3,"busyDays":3,"busyWait":9332,"avgWait":7480},
+           {"weekday":2,"hour":6,"runs":3,"p75":13559,"days":3,"busyDays":1,"busyWait":13559,"avgWait":4521},
+           {"weekday":6,"hour":9,"runs":1,"p75":20000,"days":1,"busyDays":1,"busyWait":20000,"avgWait":20000},
+           {"weekday":4,"hour":15,"runs":19,"p75":3,"days":4,"busyDays":0,"busyWait":null,"avgWait":3},
+           {"weekday":9,"hour":9,"runs":1,"p75":1}],
+          "demand":{"level":null,"longestWait":null,"recentRuns":0,"waiting":false,"cancelled":false,"age":null}}}}}
+        """#)
+        XCTAssertEqual(snapshot.activeRuns.map(\.queueEstimate), [QueueEstimate(p50: 900, p75: 1800, runs: 12), nil])
+        let blocks = QueueBlock.blocks(try XCTUnwrap(snapshot.queue?.summary(for: .gpu)), by: .week, blockHours: 3)
+        XCTAssertEqual(blocks.map { QueueText.detail($0, .gpu) }, [
+            "Wednesdays 9 AM–12 PM: GPU after 2h 5m on average, over 3 days.",
+            "Wednesdays 6 AM–9 AM: GPU after 1h 15m on average. Slow 1 of 3 days, about 3h 46m.",
+            "Sundays 9 AM–12 PM: GPU after 5h 33m, on the one day seen.",
+            "Fridays 3 PM–6 PM: GPU within a minute on average, over 4 days.",
+        ], "an impossible weekday is dropped")
+        XCTAssertEqual(QueueText.pattern(blocks, .gpu), "Heaviest Wednesdays 9 AM–12 PM: GPU after 2h 5m on average.",
+                       "one date is not a pattern")
+        XCTAssertEqual([3, 121, 2158, 3590, 9360, 36000].map(QueueText.short), ["<1m", "2m", "36m", "1h", "2.6h", "10h"])
+    }
+
+    func testQueueNowSaysWhatItRestsOn() {
+        func text(_ level: String?, _ wait: Double?, waiting: Bool? = false, age: Double? = nil, usual: QueueBlock? = nil) -> String {
+            QueueText.demand(.init(level: level, longestWait: wait, recentRuns: 1, waiting: waiting, age: age), usual: usual)
+        }
+        func usual(_ busyDays: Int, of days: Int) -> QueueBlock? {
+            let block = QueueHistory.Block(hour: 9, runs: days, p75: 900, days: days, busyDays: busyDays, busyWait: 900)
+            let summary = QueueHistory.Summary(runs: 1, delayedRuns: 0, p50: nil, p75: nil, p90: nil, byHour: [block],
+                                               byWeekday: [], demand: .init(level: nil, longestWait: nil, recentRuns: 0))
+            return QueueBlock.blocks(summary, by: .hour, blockHours: 3).first
+        }
+        XCTAssertEqual(text("high", 1440, waiting: true, age: 0), "Busy now · 24m so far")
+        XCTAssertEqual(text("some", 300, waiting: true, age: 0), "5m wait so far")
+        XCTAssertEqual(text("high", 5526, age: 1860), "Busy 31m ago")
+        XCTAssertEqual(text("low", 4, age: 60), "Quiet now")
+        XCTAssertEqual(text("high", 5526, waiting: nil), "Busy now", "older hubs give no age")
+        XCTAssertEqual(text(nil, nil), "No recent runs")
+        XCTAssertEqual(text(nil, nil, usual: usual(3, of: 4)), "Usually busy now")
+        XCTAssertEqual(text(nil, nil, usual: usual(1, of: 4)), "Sometimes busy now")
+        XCTAssertEqual(text(nil, nil, usual: usual(0, of: 4)), "Usually quiet now")
+        XCTAssertEqual(text(nil, nil, usual: usual(1, of: 1)), "No recent runs", "one date is not usual")
+        XCTAssertEqual(QueueText.demandHelp(.init(level: "high", longestWait: 5526, recentRuns: 1, waiting: false, cancelled: true, age: 1860)),
+                       "Your last run was cancelled after 1h 32m in the queue, 31m ago.")
+    }
+
+    @MainActor func testHeavierWaitsAreRedder() {
+        for name in [NSAppearance.Name.aqua, .darkAqua] {
+            NSAppearance(named: name)?.performAsCurrentDrawingAppearance {
+                // How far red leads green, from quiet to two hours and beyond.
+                let lead = [0, 119, 360, 600, 1800, 3600, 7200, 20000].map { wait -> CGFloat in
+                    let color = KaggleStyle.heat(wait).usingColorSpace(.sRGB)!
+                    return color.redComponent - color.greenComponent
+                }
+                XCTAssertLessThan(lead[0], 0, "no wait is green")
+                XCTAssertEqual(lead.prefix(6).sorted(), Array(lead.prefix(6)))
+                XCTAssertGreaterThan(lead[6], 0.45)
+                XCTAssertEqual(lead[6], lead[7])
+            }
+        }
+    }
+
+    func testCurrentQueueBlockUsesMondayAsTheFirstDay() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "UTC"))
+        let sundayMorning = Date(timeIntervalSince1970: 1_798_363_800) // 2026-12-27 09:30 UTC
+        XCTAssertEqual(QueueBlock.currentID(.weekday, blockHours: 3, at: sundayMorning, calendar: calendar), 6)
+        XCTAssertEqual(QueueBlock.currentID(.hour, blockHours: 3, at: sundayMorning, calendar: calendar), 9)
+        XCTAssertEqual(QueueBlock.currentID(.week, blockHours: 3, at: sundayMorning, calendar: calendar), QueueBlock.weekID(6, 9))
+    }
+
+    func testEmptyAccountIsReadPastTheVersionWarning() throws {
+        XCTAssertTrue(try KaggleCLI.decodeNotebooks(from: "Warning: outdated `kaggle` version\nNot found\n").isEmpty)
     }
 
     func testHubAcceleratorIsReadFromNamesAndMachineShapes() throws {

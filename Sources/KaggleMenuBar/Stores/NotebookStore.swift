@@ -26,6 +26,7 @@ final class NotebookStore: ObservableObject {
     @Published private(set) var notebooksChecked = 0
     @Published private(set) var unavailableCount = 0
     @Published private(set) var lastUpdated: Date?
+    @Published private(set) var queueHistory: QueueHistory?
     @Published private(set) var errorMessage: String?
     @Published private(set) var isRefreshing = false
     @Published private(set) var retryAfter: Date?
@@ -64,9 +65,12 @@ final class NotebookStore: ObservableObject {
 
     private static let connectedPreference = "hasConnectedToKaggle"
     static let hiddenAcceleratorsPreference = "hiddenAccelerators"
-    /// The hub refreshes its newest notebook page once a minute, so a poll at
-    /// the same pace shows a new agent run within about a minute.
+    /// The hub re-reads active runs at this pace and `track` wakes the app at
+    /// once. A run pushed elsewhere appears when the hub's cached newest page
+    /// expires, or as soon as the user refreshes or opens the panel.
     static let pollInterval: Duration = .seconds(60)
+    /// Opening the panel asks for fresh answers at most this often.
+    static let panelRefreshAge: TimeInterval = 60
     /// Quick retries after the first and second failure in a row. A brief
     /// network drop or Kaggle 5xx then never reaches the panel.
     static let retryDelays: [Duration] = [.seconds(15), .seconds(45)]
@@ -79,6 +83,9 @@ final class NotebookStore: ObservableObject {
     private let now: () -> Date
     private var pollingTask: Task<Void, Never>?
     private var refreshRequested = false
+    /// The next check should bypass the hub's cache.
+    private var freshRequested = false
+    private var lastFreshCheck: Date?
 
     private let isDemo: Bool
 
@@ -125,7 +132,9 @@ final class NotebookStore: ObservableObject {
                 title: slug,
                 status: status,
                 lastRunAt: now.addingTimeInterval(-minutesAgo * 60),
-                accelerator: accelerator
+                accelerator: accelerator,
+                queueEstimate: status == .queued && accelerator == .gpu && minutesAgo >= 2
+                    ? QueueEstimate(p50: 1200, p75: 2100, runs: 21) : nil
             )
         }
 
@@ -186,6 +195,7 @@ final class NotebookStore: ObservableObject {
             ]
         }
         notebooksChecked = 24
+        queueHistory = .demo
     }
 
     /// Shows or hides runs on `accelerator` in the menu bar. The panel always
@@ -226,9 +236,22 @@ final class NotebookStore: ObservableObject {
         }
     }
 
+    /// The user asked. A check already in flight may be answering from the hub's
+    /// cache, so it is followed by a fresh one.
     func refresh() async {
         guard !isDemo, connectionState == .connected else { return }
+        freshRequested = true
+        if isRefreshing {
+            refreshRequested = true
+            return
+        }
         nextPollDelay = await performRefresh()
+    }
+
+    /// Someone is looking at the panel, so what it shows should be current.
+    func panelOpened() async {
+        if let lastFreshCheck, now().timeIntervalSince(lastFreshCheck) < Self.panelRefreshAge { return }
+        await refresh()
     }
 
     /// `kaggle-hub track` signals this after an agent registers a submission.
@@ -277,8 +300,12 @@ final class NotebookStore: ObservableObject {
         }
 
         let started = ContinuousClock.now
+        let fresh = freshRequested
+        freshRequested = false
+        if fresh { lastFreshCheck = now() }
         do {
-            let snapshot = try await cli.activitySnapshot()
+            let snapshot = try await cli.activitySnapshot(fresh: fresh)
+            queueHistory = snapshot.queue
             activeRuns = snapshot.activeRuns
             notebooksChecked = snapshot.notebooksChecked
             unavailableCount = snapshot.unavailableCount

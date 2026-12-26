@@ -24,6 +24,11 @@ struct StatusPopover: View {
                     .padding(.bottom, 8)
             }
 
+            if store.connectionState == .connected, let history = store.queueHistory, !history.available.isEmpty {
+                separator
+                QueueSection(history: history)
+            }
+
             separator
 
             footer
@@ -190,11 +195,14 @@ struct StatusPopover: View {
         HStack(spacing: 8) {
             Text(footerStatus)
                 .monospacedDigit()
+                .lineLimit(1)
+                .help(footerHelp)
             Spacer()
             menuBarFilter
             diagnosticsMenu
             FooterButton(title: "Quit") { NSApp.terminate(nil) }
         }
+        .controlSize(.small)
         .font(.system(size: 11))
         .foregroundStyle(.secondary)
     }
@@ -236,13 +244,28 @@ struct StatusPopover: View {
 
     private var footerStatus: String {
         if store.isRefreshing { return "Checking…" }
-        if store.snapshotState == .failed { return "Last check failed" }
+        if store.snapshotState == .failed {
+            // How old the runs still on screen are.
+            return store.lastUpdated.map { "As of \(Self.checkTime($0))" } ?? "Last check failed"
+        }
         if store.failureStreak > 0 { return "Check failed · retrying" }
-        if store.unavailableCount > 0 { return "\(store.notebooksChecked) checked · \(store.unavailableCount) unavailable" }
         if let lastUpdated = store.lastUpdated {
-            return "Updated \(lastUpdated.formatted(date: .omitted, time: .shortened))"
+            return "Updated \(Self.checkTime(lastUpdated))"
         }
         return "Uses the official Kaggle CLI"
+    }
+
+    private var footerHelp: String {
+        guard store.lastUpdated != nil else { return "" }
+        let checked = "\(store.notebooksChecked) notebooks checked"
+        return store.unavailableCount > 0 ? "\(checked), \(store.unavailableCount) unavailable" : checked
+    }
+
+    /// "10:16 AM", with the weekday once it is not from today.
+    static func checkTime(_ date: Date) -> String {
+        Calendar.current.isDateInToday(date)
+            ? date.formatted(date: .omitted, time: .shortened)
+            : date.formatted(.dateTime.weekday(.abbreviated).hour().minute())
     }
 
     private var separator: some View {
