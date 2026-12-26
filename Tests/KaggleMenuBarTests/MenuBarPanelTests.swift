@@ -14,7 +14,11 @@ final class MenuBarPanelTests: XCTestCase {
     }
 
     private func makePanel() -> MenuBarPanel {
-        MenuBarPanel(content: Color.gray.frame(width: 200, height: 120))
+        let panel = MenuBarPanel(content: Color.gray.frame(width: 200, height: 120))
+        // Really ordered in, but behind the wallpaper and without focus.
+        panel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopWindow)) - 1)
+        panel.present = { $0.orderFrontRegardless() }
+        return panel
     }
 
     private func settle(_ seconds: TimeInterval = 0.6) {
