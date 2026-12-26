@@ -23,6 +23,8 @@ Each active notebook is a circle on a graphite capsule, beside Kaggle's k:
 
 Click the item for a panel listing each notebook with its status, hardware, elapsed time and project. Select a row to open the notebook on Kaggle.
 
+The refresh button, and opening the panel, ask kaggle-hub for fresh answers instead of cached ones (opening it does so at most once a minute). The footer says when the runs on screen were last confirmed; after a failed check it reads **As of** that time.
+
 When a check succeeds and nothing is queued or running, the item shrinks to zero width. It keeps its place in the menu bar and comes back as soon as a run is found. Setup, the first check and errors always stay visible. Open the app again (Spotlight, Finder) to show the panel while the item is hidden.
 
 ## Install
@@ -64,6 +66,18 @@ kaggle kernels push -p ./my-notebook && kaggle-hub track owner/slug --accelerato
 ```
 
 `--accelerator` takes `CPU`, `GPU`, `TPU` or a Kaggle machine shape such as `NvidiaTeslaT4` or `TpuV6E8`. Runs with unknown hardware, including every run in direct mode, are drawn without a glyph and always show.
+
+## Queue times
+
+With kaggle-hub, the panel shows how long your runs waited until Kaggle granted a session, for each kind of hardware:
+
+- Each day is a strip from midnight to midnight in three-hour blocks. Green blocks start within 2 minutes; longer waits go through amber (10 to 30 minutes) to red (an hour) and deep red (2 hours or more). Gray blocks have no runs yet. The line on today's strip is now, and **All** puts every day together.
+- **avg** is the day's average wait, on the same colors, so heavier days are redder. Point at a block or an average for its numbers.
+- Only waits that ended with a session count. A run cancelled while queued, or still waiting, never shows as a wait time.
+- A wait counts in every block it ran through, not only the one the run was pushed in: a run queued from 8 AM to noon makes 9 AM slow too. Later blocks count the time still to go. Each date has one vote per block, its longest wait, so twenty quick runs on one afternoon do not hide a slow one the week before. Averages cover the last 90 days.
+- The label at the top follows the latest evidence from the last three hours: a run still queued (**Busy now · 24m so far**), or else the last one to leave the queue (**Quiet now**, **Busy 31m ago**). A new push does not clear a busy label until it starts quickly or waits longer. With nothing recent it says what this time is usually like.
+
+The hub measures a wait from `kaggle-hub track` to the session start Kaggle reports, so track right after each push. It is your own history, not a Kaggle-wide figure. `kaggle-hub queue-stats` prints the same numbers for scripts. Direct mode keeps no history.
 
 ## When a check fails
 

@@ -22,6 +22,12 @@ final class MenuBarPanel: NSPanel {
     private var transitionGeneration = 0
     private(set) var isOpen = false
     var onClose: (() -> Void)?
+    /// Puts the panel on screen with keyboard focus. Tests replace it, so that
+    /// running them does not flash a panel or take focus from other apps.
+    var present: (MenuBarPanel) -> Void = { panel in
+        panel.makeKeyAndOrderFront(nil)
+        NSApp.activate()
+    }
 
     init<Content: View>(content: Content) {
         hostingView = NSHostingView(rootView: AnyView(EmptyView()))
@@ -71,8 +77,7 @@ final class MenuBarPanel: NSPanel {
         isOpen = true
         // A panel reopened while still closing fades back from where it is.
         if !isVisible { alphaValue = 0 }
-        makeKeyAndOrderFront(nil)
-        NSApp.activate()
+        present(self)
         // Opening with the mouse should not land a focus ring on the first
         // button; Tab still moves focus into the panel.
         makeFirstResponder(nil)

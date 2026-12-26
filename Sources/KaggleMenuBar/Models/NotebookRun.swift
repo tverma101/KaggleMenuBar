@@ -9,6 +9,8 @@ struct NotebookRun: Identifiable, Hashable, Sendable {
     var project: String? = nil
     /// Only kaggle-hub reports it; Kaggle's notebook list does not.
     var accelerator: Accelerator? = nil
+    /// How much longer it may stay queued, when kaggle-hub has enough history.
+    var queueEstimate: QueueEstimate? = nil
 
     var id: String { ref }
 
@@ -66,6 +68,8 @@ struct ActivitySnapshot: Sendable {
     let notebooksChecked: Int
     var unavailableCount: Int = 0
     var source: Source = .direct
+    /// Only kaggle-hub keeps it.
+    var queue: QueueHistory? = nil
 }
 
 /// Time since a run's `lastRunAt`, in whole minutes.

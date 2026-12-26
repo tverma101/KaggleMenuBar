@@ -2,7 +2,8 @@
 """Reference "kaggle-hub" for the KaggleMenuBar app (stdlib only, Python 3.11+).
 
 Commands:
-  kaggle-hub monitor-snapshot
+  kaggle-hub monitor-snapshot [--fresh]
+  kaggle-hub queue-stats
   kaggle-hub track REF [--project NAME] [--accelerator NAME]
 
 One shared state file and one request budget serve every local process that
@@ -22,7 +23,7 @@ import sys
 import tempfile
 import time
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 NOTIFICATION = b"app.kernelwatch.KernelWatch.refresh"
 NOT_INSTALLED = "The Kaggle CLI is not installed or is missing from PATH."
@@ -39,6 +40,17 @@ TRACK_WINDOW = 3600  # rule (d): tracked within this long ago
 NEW_SCRIPT_WINDOW = 3600  # NEW_SCRIPT counts as queued within this long
 FIRST_SEEN_SKEW = 12 * 3600  # lastRunAt rule: listed time this far behind first-seen
 TRACK_RETENTION = 7 * 86400
+
+# Queue history
+STATS_DAYS = 90
+TRACK_LAG = 120  # track runs just after the push, so a session may start before it
+ABANDONED = 24 * 3600  # an entry still waiting after this is dropped
+DELAYED = 120  # a wait this long means the push queued
+REPUSH = 900  # tracking again this long after an unseen push is a new push
+MIN_ESTIMATE_RUNS = 5  # fewer longer waits cannot say how much longer
+LONG_WAIT = 600
+DEMAND_WINDOW = 3 * 3600
+BLOCK_HOURS = 3
 
 KNOWN_STATUSES = {
     "QUEUED",
@@ -167,6 +179,111 @@ def run_start(listed, tracked_at, first_active):
     return listed
 
 
+# ----------------------------------------------------------- queue history
+
+
+def percentile(values, share):
+    """Nearest rank, so every figure shown is a wait that happened."""
+    if not values:
+        return None
+    return round(sorted(values)[max(0, math.ceil(share * len(values)) - 1)])
+
+
+def queue_estimate(history, entry, now):
+    """How much longer a queued run may wait, from past runs on the same
+    hardware that waited longer than it has. None without enough of them."""
+    waited = now - entry["queued_at"]
+    left = [e["started_at"] - e["queued_at"] - waited for e in history
+            if e.get("accelerator") and e.get("accelerator") == entry.get("accelerator")
+            and e.get("started_at") is not None and not e.get("cancelled")]
+    left = [seconds for seconds in left if seconds > 0]
+    if waited < DELAYED or len(left) < MIN_ESTIMATE_RUNS:
+        return None
+    return {"p50": percentile(left, 0.5), "p75": percentile(left, 0.75), "runs": len(left)}
+
+
+def spread(waits, hours):
+    """Waits by the local block of `hours` they ran through, not only the one
+    they were pushed in: a run queued from 8 to noon was also waiting at 9.
+    Later blocks get the time still to go when they began. A wait that ended
+    just after a block began says nothing about that block."""
+    blocks = {}
+    for queued, wait in waits:
+        local = datetime.fromtimestamp(queued)
+        block = local.replace(hour=local.hour // hours * hours, minute=0, second=0, microsecond=0)
+        left = wait
+        while True:
+            blocks.setdefault(block, []).append(left)
+            block += timedelta(hours=hours)
+            left = queued + wait - block.timestamp()
+            if left < DELAYED:
+                break
+    return blocks
+
+
+def bucket(days):
+    """One vote per day, its longest wait, so a burst of pushes on one day does
+    not outweigh the others."""
+    longest = [max(waits) for waits in days]
+    busy = [wait for wait in longest if wait >= LONG_WAIT]
+    return {"runs": sum(map(len, days)), "p75": percentile(longest, 0.75),
+            "days": len(days), "busyDays": len(busy), "busyWait": percentile(busy, 0.5),
+            "avgWait": round(sum(longest) / len(longest)) if longest else None}
+
+
+def demand(ended, waiting, now):
+    """How long the queue is, by the latest evidence: runs waiting now, else
+    the wait that ended last. A wait so far is only a minimum, so a short one
+    does not overrule a longer wait that ended recently. `ended` has each push,
+    its wait and whether it was cancelled instead of getting a session."""
+    waiting = [wait for wait in waiting if wait >= DELAYED]
+    recent = [(queued + wait, wait, cancelled) for queued, wait, cancelled in ended
+              if queued + wait >= now - DEMAND_WINDOW]
+    at, wait, cancelled = max(recent, default=(None, None, False))
+    current = bool(waiting) and (wait is None or max(waiting) >= min(wait, LONG_WAIT))
+    if current:
+        at, wait, cancelled = now, max(waiting), False
+    if wait is None:
+        return {"level": None, "longestWait": None, "recentRuns": 0, "waiting": False, "cancelled": False, "age": None}
+    level = "high" if wait >= LONG_WAIT else "some" if wait >= DELAYED else "low"
+    return {"level": level, "longestWait": round(wait), "recentRuns": len(recent) + len(waiting),
+            "waiting": current, "cancelled": cancelled, "age": max(0, round(now - at))}
+
+
+def queue_summary(history, now):
+    """Typical waits by hardware. Hours and weekdays are this computer's local
+    time; weekday 0 is Monday."""
+    result = {}
+    for name in ("GPU", "TPU", "CPU"):
+        entries = [e for e in history if e.get("accelerator") == name]
+        ended = [(e["queued_at"], max(0.0, e["started_at"] - e["queued_at"]), bool(e.get("cancelled")))
+                 for e in entries if e.get("started_at") is not None and e["queued_at"] >= now - STATS_DAYS * 86400]
+        pending = [now - e["queued_at"] for e in entries
+                   if e.get("started_at") is None and e.get("last_queued_at") is not None]
+        if not ended and not pending:
+            continue
+        # Only waits that ended with a session, so every figure is how long one
+        # took to get. The others only say whether it is busy now.
+        done = [(queued, wait) for queued, wait, cancelled in ended if not cancelled]
+        blocks, days = spread(done, BLOCK_HOURS), spread(done, 24)
+        week = sorted({(day.weekday(), day.hour) for day in blocks})
+        lengths = [wait for _, wait in done]
+        result[name] = {
+            "runs": len(done),
+            "delayedRuns": sum(wait >= DELAYED for wait in lengths),
+            "p50": percentile(lengths, 0.5), "p75": percentile(lengths, 0.75), "p90": percentile(lengths, 0.9),
+            "byHour": [{"hour": hour, **bucket([w for day, w in blocks.items() if day.hour == hour])}
+                       for hour in range(0, 24, BLOCK_HOURS)],
+            "byWeekday": [{"weekday": index, **bucket([w for day, w in days.items() if day.weekday() == index])}
+                          for index in range(7)],
+            "byWeek": [{"weekday": index, "hour": hour,
+                        **bucket([w for day, w in blocks.items() if (day.weekday(), day.hour) == (index, hour)])}
+                       for index, hour in week],
+            "demand": demand(ended, pending, now),
+        }
+    return {"days": STATS_DAYS, "blockHours": BLOCK_HOURS, "accelerators": result}
+
+
 # ------------------------------------------------------------------- state
 
 
@@ -212,6 +329,11 @@ def load_state(path):
     for key in ("notebooks", "tracked"):
         if not isinstance(data.get(key), dict):
             data[key] = {}
+    history = data.get("queue_history")
+    data["queue_history"] = [
+        entry for entry in (history if isinstance(history, list) else [])
+        if isinstance(entry, dict) and isinstance(entry.get("ref"), str) and number(entry.get("queued_at"))
+    ]
     for key in ("retry_after", "last_cli_call"):
         data[key] = number(data.get(key)) or 0.0
     return data
@@ -351,6 +473,61 @@ class Hub:
             raise HubError(f"Unrecognized Kaggle status {status} for {ref}.")
         return status
 
+    # -- queue history --
+
+    def open_wait(self, ref, now):
+        return next((entry for entry in self.state["queue_history"]
+                     if entry["ref"] == ref and entry.get("started_at") is None
+                     and now - entry["queued_at"] < ABANDONED), None)
+
+    def start_wait(self, ref, now, accelerator, seen=False):
+        """A push was registered or seen. Doing it twice keeps the first time,
+        unless nothing has seen that push waiting lately: it probably ran
+        unobserved, and joining the two would record the gap as a wait."""
+        entry = self.open_wait(ref, now)
+        if entry is not None and not seen and now - max(entry["queued_at"], entry["last_queued_at"] or 0) > REPUSH:
+            self.state["queue_history"].remove(entry)
+            entry = None
+        if entry is None:
+            entry = {"ref": ref, "queued_at": now, "started_at": None, "last_queued_at": None}
+            self.state["queue_history"].append(entry)
+        if accelerator is not None:
+            entry["accelerator"] = accelerator
+        return entry
+
+    def record_wait(self, ref, status, listed):
+        """Kaggle's listed run time is when the session started, so a wait is
+        that time minus the push. The list is read in the same snapshot."""
+        now = time.time()
+        meta = self.state["tracked"].get(ref)
+        accelerator = meta.get("accelerator") if isinstance(meta, dict) else None
+        if status == "QUEUED":
+            self.start_wait(ref, now, accelerator, seen=True)["last_queued_at"] = now
+            return
+        entry = self.open_wait(ref, now)
+        if entry is None or status not in ("RUNNING", "COMPLETE", "ERROR", "CANCEL_ACKNOWLEDGED"):
+            return
+        earliest = max(entry["queued_at"] - TRACK_LAG, entry["last_queued_at"] or 0)
+        start = listed if listed is not None and listed >= earliest else None
+        if start is None and entry["last_queued_at"] is not None and status == "RUNNING":
+            start = now
+        if (start is None and status == "CANCEL_ACKNOWLEDGED"
+                and (entry["last_queued_at"] or 0) - entry["queued_at"] >= DELAYED):
+            start = entry["last_queued_at"]  # it waited at least this long
+            entry["cancelled"] = True
+        known = {e.get("started_at") for e in self.state["queue_history"] if e["ref"] == ref}
+        if start is None or start in known:
+            # Registered mid-run or after it ended, or cancelled before it had waited.
+            self.state["queue_history"].remove(entry)
+        else:
+            entry["started_at"] = max(start, entry["queued_at"])
+
+    def prune_waits(self, now):
+        self.state["queue_history"] = [
+            entry for entry in self.state["queue_history"]
+            if now - entry["queued_at"] < (ABANDONED if entry.get("started_at") is None else STATS_DAYS * 86400)
+        ]
+
     # -- snapshot --
 
     def snapshot(self):
@@ -405,6 +582,7 @@ class Hub:
                 raw_status = self.read_status(ref)
                 status = self.map_status(raw_status, row["listed"], tracked_at(ref))
                 checked_at = time.time()
+                self.record_wait(ref, status, row["listed"])
             else:
                 # Not checked: anything that was active is assumed finished.
                 status = before.get("status") or "COMPLETE"
@@ -447,6 +625,7 @@ class Hub:
                 "lastRunAt": format_time(start if start is not None else now),
                 "project": project if isinstance(project, str) else None,
                 "accelerator": accelerator if accelerator in ("CPU", "GPU", "TPU") else None,
+                "queueEstimate": self.estimate(row["ref"], now) if entry["status"] == "QUEUED" else None,
             }))
         active.sort(key=lambda pair: (-pair[0], pair[1]["ref"]))
 
@@ -456,7 +635,17 @@ class Hub:
             "notebooksChecked": len(rows),
             "unavailableCount": unavailable + skipped,
             "checkedAt": time.time(),
+            "queue": self.queue_stats(),
         }
+
+    def estimate(self, ref, now):
+        entry = self.open_wait(ref, now)
+        return queue_estimate(self.state["queue_history"], entry, now) if entry else None
+
+    def queue_stats(self):
+        now = time.time()
+        self.prune_waits(now)
+        return queue_summary(self.state["queue_history"], now)
 
     @staticmethod
     def map_status(raw, listed, tracked_stamp):
@@ -492,6 +681,13 @@ def command_snapshot():
     sys.stdout.write(json.dumps(payload, separators=(",", ":")) + "\n")
 
 
+def command_queue_stats():
+    directory = state_dir()
+    with locked(directory):
+        payload = Hub(directory, "", 0.0).queue_stats()
+    sys.stdout.write(json.dumps(payload, separators=(",", ":")) + "\n")
+
+
 def notify_app():
     if sys.platform != "darwin" or os.environ.get("KAGGLE_HUB_NO_NOTIFY"):
         return
@@ -516,6 +712,7 @@ def command_track(ref_argument, project, accelerator_argument=None):
         hub = Hub(directory, "", 0.0)
         stamp = time.time()
         hub.state["tracked"][ref] = {"tracked_at": stamp, "project": project, "accelerator": accelerator}
+        hub.start_wait(ref, stamp, accelerator)
         hub.save()
     notify_app()
     sys.stdout.write(json.dumps({"ref": ref, "trackedAt": stamp}, separators=(",", ":")) + "\n")
@@ -529,7 +726,10 @@ class Parser(argparse.ArgumentParser):
 def build_parser():
     parser = Parser(prog="kaggle-hub", description="Shared Kaggle notebook status hub.")
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("monitor-snapshot", help="print active notebook runs as JSON")
+    monitor = commands.add_parser("monitor-snapshot", help="print active notebook runs as JSON")
+    # This hub reads the list and every active run on each snapshot already.
+    monitor.add_argument("--fresh", action="store_true", help="bypass cached answers for a person asking now")
+    commands.add_parser("queue-stats", help="print how long runs waited for a session as JSON")
     track = commands.add_parser("track", help="record that a notebook was just pushed")
     track.add_argument("ref", help="owner/slug or https://www.kaggle.com/code/owner/slug")
     track.add_argument("--project", default=None, help="project name to attach")
@@ -543,6 +743,8 @@ def main(argv=None):
         args = build_parser().parse_args(argv)
         if args.command == "monitor-snapshot":
             command_snapshot()
+        elif args.command == "queue-stats":
+            command_queue_stats()
         else:
             command_track(args.ref, args.project, args.accelerator)
     except HubError as exc:

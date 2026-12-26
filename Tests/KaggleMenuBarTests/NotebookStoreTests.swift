@@ -15,12 +15,14 @@ private actor ScriptedKaggle: KaggleActivityProviding {
     enum TestError: Error { case unavailable }
     private var replies: [Reply]
     private(set) var requests = 0
+    private(set) var freshRequests: [Bool] = []
 
     init(_ replies: [Reply]) { self.replies = replies }
     func signIn() async throws {}
 
-    func activitySnapshot() async throws -> ActivitySnapshot {
+    func activitySnapshot(fresh: Bool) async throws -> ActivitySnapshot {
         requests += 1
+        freshRequests.append(fresh)
         guard !replies.isEmpty else { throw TestError.unavailable }
         switch replies.removeFirst() {
         case .snapshot(let snapshot): return snapshot
@@ -35,12 +37,14 @@ private actor ScriptedKaggle: KaggleActivityProviding {
 private actor HeldKaggle: KaggleActivityProviding {
     private var gate: CheckedContinuation<Void, Never>?
     private(set) var requests = 0
+    private(set) var freshRequests: [Bool] = []
     var isHolding: Bool { gate != nil }
 
     func signIn() async throws {}
 
-    func activitySnapshot() async throws -> ActivitySnapshot {
+    func activitySnapshot(fresh: Bool) async throws -> ActivitySnapshot {
         requests += 1
+        freshRequests.append(fresh)
         if requests == 1 { await withCheckedContinuation { gate = $0 } }
         return ActivitySnapshot(activeRuns: [], notebooksChecked: 1)
     }
@@ -92,6 +96,38 @@ final class NotebookStoreTests: XCTestCase {
             XCTAssertFalse(store.isStatusItemVisible)
             XCTAssertFalse(store.isRefreshing)
         }
+    }
+
+    func testOpeningThePanelChecksFreshAtMostOnceAMinute() async {
+        var clock = Date()
+        await withStore([.snapshot(idle), .snapshot(idle), .snapshot(idle)], now: { clock }) { store, cli in
+            await store.panelOpened()
+            clock += 30
+            await store.panelOpened()
+            var requests = await cli.freshRequests
+            XCTAssertEqual(requests, [true])
+            clock += 31
+            await store.panelOpened()
+            requests = await cli.freshRequests
+            XCTAssertEqual(requests, [true, true])
+        }
+    }
+
+    func testRefreshDuringACheckIsFollowedByAFreshOne() async throws {
+        let defaults = testDefaults(connected: true)
+        defer { defaults.removePersistentDomain(forName: Self.suite) }
+        let cli = HeldKaggle()
+        let store = NotebookStore(cli: cli, defaults: defaults, startPolling: false, log: log)
+        store.refreshSoon()
+        while await !cli.isHolding { await Task.yield() }
+        await store.refresh()
+        await cli.release()
+        for _ in 0..<200 {
+            if await cli.requests == 2 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let requests = await cli.freshRequests
+        XCTAssertEqual(requests, [false, true])
     }
 
     func testQueuedAndRunningNotebooksRestoreItemAndCompletionHidesIt() async {

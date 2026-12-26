@@ -2,7 +2,12 @@ import Foundation
 
 protocol KaggleActivityProviding: Sendable {
     func signIn() async throws
-    func activitySnapshot() async throws -> ActivitySnapshot
+    /// `fresh` means a person asked now, so a hub should bypass its cached answers.
+    func activitySnapshot(fresh: Bool) async throws -> ActivitySnapshot
+}
+
+extension KaggleActivityProviding {
+    func activitySnapshot() async throws -> ActivitySnapshot { try await activitySnapshot(fresh: false) }
 }
 
 /// Where snapshots come from. `automatic` uses kaggle-hub when one is
@@ -87,24 +92,28 @@ struct KaggleCLI: KaggleActivityProviding {
         }
     }
 
-    func activitySnapshot() async throws -> ActivitySnapshot {
+    func activitySnapshot(fresh: Bool) async throws -> ActivitySnapshot {
         switch source {
         case .hub:
             guard let hub = locateHub() else { throw KaggleCLIError.missingHub }
-            return try await hubSnapshot(hub)
+            return try await hubSnapshot(hub, fresh: fresh)
         case .direct:
             return try await directSnapshot()
         case .automatic:
-            if let hub = locateHub() { return try await hubSnapshot(hub) }
+            if let hub = locateHub() { return try await hubSnapshot(hub, fresh: fresh) }
             return try await directSnapshot()
         }
     }
 
     // MARK: - Hub mode
 
-    private func hubSnapshot(_ hub: URL) async throws -> ActivitySnapshot {
-        let arguments = ["monitor-snapshot"]
+    private func hubSnapshot(_ hub: URL, fresh: Bool) async throws -> ActivitySnapshot {
+        let arguments = ["monitor-snapshot"] + (fresh ? ["--fresh"] : [])
         let result = try await execute(.hub(hub), arguments, timeout: Self.hubTimeout)
+        // A hub from before `--fresh` rejects it.
+        if fresh, result.exitCode == 2, result.stderr.contains("unrecognized arguments") {
+            return try await hubSnapshot(hub, fresh: false)
+        }
         guard result.succeeded else {
             throw failure(result, tool: .hub(hub), arguments: arguments, timeout: Self.hubTimeout)
         }
@@ -129,18 +138,33 @@ struct KaggleCLI: KaggleActivityProviding {
                 let project: String?
                 /// Optional: hubs that predate it, or do not know, leave it out.
                 let accelerator: String?
+                /// Optional, as above.
+                let queueEstimate: QueueEstimate?
             }
             let activeRuns: [Run]
             let notebooksChecked: Int
             let unavailableCount: Int?
+            let queue: QueueHistory?
+
+            private enum CodingKeys: CodingKey { case activeRuns, notebooksChecked, unavailableCount, queue }
+
+            init(from decoder: Decoder) throws {
+                let values = try decoder.container(keyedBy: CodingKeys.self)
+                activeRuns = try values.decode([Run].self, forKey: .activeRuns)
+                notebooksChecked = try values.decode(Int.self, forKey: .notebooksChecked)
+                unavailableCount = try values.decodeIfPresent(Int.self, forKey: .unavailableCount)
+                // Optional extra: older hubs leave it out, and a shape this app
+                // cannot read must not cost the run list.
+                queue = try? values.decodeIfPresent(QueueHistory.self, forKey: .queue)
+            }
         }
         let snapshot = try JSONDecoder().decode(SharedSnapshot.self, from: Data(output.utf8))
         return ActivitySnapshot(activeRuns: snapshot.activeRuns.map {
             NotebookRun(ref: $0.ref, title: $0.title, status: $0.status,
                         lastRunAt: KaggleTimestamp.date(from: $0.lastRunAt), project: $0.project,
-                        accelerator: Accelerator(kaggleName: $0.accelerator))
+                        accelerator: Accelerator(kaggleName: $0.accelerator), queueEstimate: $0.queueEstimate)
         }, notebooksChecked: snapshot.notebooksChecked, unavailableCount: snapshot.unavailableCount ?? 0,
-           source: .hub)
+           source: .hub, queue: snapshot.queue)
     }
 
     // MARK: - Direct mode
@@ -317,7 +341,9 @@ struct KaggleCLI: KaggleActivityProviding {
 
     static func decodeNotebooks(from output: String) throws -> [NotebookMetadata] {
         let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed.caseInsensitiveCompare("Not found") != .orderedSame else {
+        // The CLI can print its "outdated version" warning on stdout first.
+        let answer = trimmed.split(separator: "\n").filter { !$0.hasPrefix("Warning:") }.joined(separator: "\n")
+        guard !answer.isEmpty, answer.caseInsensitiveCompare("Not found") != .orderedSame else {
             return []
         }
 

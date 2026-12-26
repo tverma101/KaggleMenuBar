@@ -38,6 +38,10 @@ struct NotebookRow: View {
                             Text("·").foregroundStyle(.tertiary)
                             Text(elapsed).foregroundStyle(.secondary)
                         }
+                        if let estimate = queueEstimate {
+                            Text("·").foregroundStyle(.tertiary)
+                            Text("~\(QueueText.wait(estimate.p50)) left").foregroundStyle(.secondary).lineLimit(1)
+                        }
                     }
                     .font(.system(size: 11, weight: .medium))
                     .monospacedDigit()
@@ -80,6 +84,7 @@ struct NotebookRow: View {
         var parts = [run.title, run.status.label]
         if let accelerator = run.accelerator { parts.append(accelerator.label) }
         if let elapsed { parts.append(elapsed) }
+        if let queueEstimate { parts.append("about \(QueueText.wait(queueEstimate.p50)) left in the queue") }
         if hiddenFromMenuBar { parts.append("hidden from the menu bar") }
         return parts.joined(separator: ", ")
     }
@@ -89,7 +94,12 @@ struct NotebookRow: View {
         run.lastRunAt.map { ElapsedTime.label(since: $0, now: now) }
     }
 
+    private var queueEstimate: QueueEstimate? { run.status == .queued ? run.queueEstimate : nil }
+
     private var lastRunHelp: String {
+        if let estimate = queueEstimate {
+            return "\(run.ref)\n" + QueueText.estimateHelp(estimate)
+        }
         guard let start = run.lastRunAt else { return run.ref }
         return "\(run.ref)\nLast run started \(start.formatted(date: .omitted, time: .shortened))"
     }
